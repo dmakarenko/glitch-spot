@@ -55,8 +55,11 @@ core-graphics = "0.25"
 core-foundation = "0.10"
 hpke = { version = "0.13", default-features = false, features = ["alloc", "x25519"] }
 percent-encoding = "2"
+qrcode = { version = "0.14", default-features = false, features = ["image"] }
 
 [dev-dependencies]
 tower = { version = "0.4", features = ["util"] }
 tempfile = "3"
 filetime = "0.2"
+rqrr = "0.10.1"
+rand_core = { version = "0.9", features = ["os_rng"] }
