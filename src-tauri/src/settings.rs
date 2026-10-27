@@ -131,6 +131,8 @@ struct ConfigFile {
     tray: TraySection,
     #[serde(default)]
     snapshot: SnapshotSection,
+    #[serde(default)]
+    receive: ReceiveSection,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -163,8 +165,15 @@ struct SnapshotSection {
     redaction_style: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct ReceiveSection {
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
 pub struct Settings {
-    provider: RwLock<ProviderKind>,
+    /// `None` until a provider is stored, so receive can pick Tailscale Funnel as its default.
+    provider: RwLock<Option<ProviderKind>>,
     mcp_port: u16,
     /// Tray icon flags. `Arc<AtomicBool>` mirrors the `mcp_bound` pattern —
     /// the animation loop reads these every tick (~10Hz) and the menu handler
@@ -175,6 +184,7 @@ pub struct Settings {
     snapshot_retention: RwLock<SnapshotRetention>,
     clipboard_format: RwLock<ClipboardFormat>,
     redaction_style: RwLock<RedactionStyle>,
+    receive_enabled: AtomicBool,
 }
 
 impl Settings {
@@ -204,8 +214,7 @@ impl Settings {
             .get("tunnel")
             .and_then(|t| t.get("provider"))
             .and_then(|v| v.as_str())
-            .and_then(ProviderKind::from_name)
-            .unwrap_or_default();
+            .and_then(ProviderKind::from_name);
 
         let mcp_port = parsed
             .get("mcp")
@@ -248,6 +257,12 @@ impl Settings {
             .and_then(RedactionStyle::from_name)
             .unwrap_or_default();
 
+        let receive_enabled = parsed
+            .get("receive")
+            .and_then(|r| r.get("enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         Ok(Settings {
             provider: RwLock::new(provider),
             mcp_port,
@@ -256,11 +271,15 @@ impl Settings {
             snapshot_retention: RwLock::new(snapshot_retention),
             clipboard_format: RwLock::new(clipboard_format),
             redaction_style: RwLock::new(redaction_style),
+            receive_enabled: AtomicBool::new(receive_enabled),
         })
     }
 
     pub fn current_provider(&self) -> ProviderKind {
-        *self.provider.read().expect("settings lock poisoned")
+        self.provider
+            .read()
+            .expect("settings lock poisoned")
+            .unwrap_or_default()
     }
 
     pub fn mcp_port(&self) -> u16 {
@@ -288,7 +307,7 @@ impl Settings {
     pub fn save_provider(&self, dir: &Path, kind: ProviderKind) -> io::Result<()> {
         {
             let mut w = self.provider.write().expect("settings lock poisoned");
-            *w = kind;
+            *w = Some(kind);
         }
         self.write_config_file(dir)
     }
@@ -359,6 +378,23 @@ impl Settings {
         self.write_config_file(dir)
     }
 
+    pub fn receive_enabled(&self) -> bool {
+        self.receive_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Update the receive toggle AND persist it. Turning it on stores Tailscale Funnel
+    /// when no provider is stored yet.
+    pub fn save_receive_enabled(&self, dir: &Path, enabled: bool) -> io::Result<()> {
+        if enabled {
+            self.provider
+                .write()
+                .expect("settings lock poisoned")
+                .get_or_insert(ProviderKind::Tailscale);
+        }
+        self.receive_enabled.store(enabled, Ordering::Relaxed);
+        self.write_config_file(dir)
+    }
+
     /// Snapshot all in-memory settings into the on-disk config. All `save_*`
     /// methods go through here so that saving one section never silently drops
     /// the others.
@@ -366,7 +402,11 @@ impl Settings {
         let (animated, coloured) = self.current_tray();
         let cfg = ConfigFile {
             tunnel: TunnelSection {
-                provider: Some(self.current_provider().as_str().to_string()),
+                provider: self
+                    .provider
+                    .read()
+                    .expect("settings lock poisoned")
+                    .map(|p| p.as_str().to_string()),
             },
             mcp: McpSection {
                 port: Some(self.mcp_port),
@@ -379,6 +419,9 @@ impl Settings {
                 retention: Some(self.current_retention().as_str().to_string()),
                 clipboard_format: Some(self.current_clipboard_format().as_str().to_string()),
                 redaction_style: Some(self.current_redaction_style().as_str().to_string()),
+            },
+            receive: ReceiveSection {
+                enabled: Some(self.receive_enabled()),
             },
         };
         let text = toml::to_string_pretty(&cfg).map_err(io::Error::other)?;
@@ -866,5 +909,63 @@ mod tests {
             RedactionStyle::Solid,
             "style applied"
         );
+    }
+
+    #[test]
+    fn receive_is_off_by_default() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let settings = Settings::load_from(temp.path()).unwrap();
+        assert!(!settings.receive_enabled());
+    }
+
+    #[test]
+    fn save_receive_enabled_roundtrip() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let settings = Settings::load_from(temp.path()).unwrap();
+        settings.save_receive_enabled(temp.path(), true).unwrap();
+        assert!(Settings::load_from(temp.path()).unwrap().receive_enabled());
+        settings.save_receive_enabled(temp.path(), false).unwrap();
+        assert!(!Settings::load_from(temp.path()).unwrap().receive_enabled());
+    }
+
+    #[test]
+    fn receive_on_without_stored_provider_stores_tailscale() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let settings = Settings::load_from(temp.path()).unwrap();
+        settings
+            .save_tray_appearance(temp.path(), false, false)
+            .unwrap();
+        settings.save_receive_enabled(temp.path(), true).unwrap();
+        assert_eq!(settings.current_provider(), ProviderKind::Tailscale);
+        let reloaded = Settings::load_from(temp.path()).unwrap();
+        assert_eq!(reloaded.current_provider(), ProviderKind::Tailscale);
+    }
+
+    #[test]
+    fn receive_on_keeps_an_explicit_provider() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let settings = Settings::load_from(temp.path()).unwrap();
+        settings
+            .save_provider(temp.path(), ProviderKind::Cloudflared)
+            .unwrap();
+        settings.save_receive_enabled(temp.path(), true).unwrap();
+        let reloaded = Settings::load_from(temp.path()).unwrap();
+        assert_eq!(reloaded.current_provider(), ProviderKind::Cloudflared);
+    }
+
+    #[test]
+    fn save_provider_and_retention_preserve_receive_enabled() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let settings = Settings::load_from(temp.path()).unwrap();
+        settings.save_receive_enabled(temp.path(), true).unwrap();
+        settings
+            .save_provider(temp.path(), ProviderKind::Ngrok)
+            .unwrap();
+        settings
+            .save_retention(temp.path(), SnapshotRetention::Days30)
+            .unwrap();
+        let reloaded = Settings::load_from(temp.path()).unwrap();
+        assert!(reloaded.receive_enabled(), "receive preserved");
+        assert_eq!(reloaded.current_provider(), ProviderKind::Ngrok);
     }
 }

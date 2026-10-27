@@ -27,13 +27,21 @@ pub fn verify_ct(provided: &str, stored: &str) -> bool {
 }
 
 pub fn write_for(snapshot_dir: &Path, token: &str) -> io::Result<()> {
-    use std::io::Write;
-    let final_path = snapshot_dir.join(TOKEN_FILE);
-    let temp_path = snapshot_dir.join(format!(".{TOKEN_FILE}.tmp"));
+    write_private(
+        &snapshot_dir.join(TOKEN_FILE),
+        format!("{token}\n").as_bytes(),
+    )
+}
 
-    // Best-effort cleanup of a stale temp from a prior crashed write.
-    // We ignore NotFound; any other error will surface from the next open() anyway.
-    let _ = std::fs::remove_file(&temp_path);
+/// Replaces `path` with `bytes` in one rename; the file is 0600 from its creation.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
+        .to_string_lossy();
+    // A random temp name per write, so concurrent writers never share a temp file.
+    let temp_path = path.with_file_name(format!(".{name}.{}.tmp", generate()));
 
     #[cfg(unix)]
     {
@@ -43,17 +51,18 @@ pub fn write_for(snapshot_dir: &Path, token: &str) -> io::Result<()> {
             .create_new(true)
             .mode(0o600)
             .open(&temp_path)?;
-        file.write_all(token.as_bytes())?;
-        file.write_all(b"\n")?;
+        file.write_all(bytes)?;
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(&temp_path, format!("{token}\n"))?;
+        std::fs::write(&temp_path, bytes)?;
     }
 
-    // Atomic rename — overwrites any existing share-token in one syscall,
+    // Atomic rename — overwrites any existing file in one syscall,
     // and the new file inherits the 0o600 mode set at create_new time.
-    std::fs::rename(&temp_path, &final_path)
+    std::fs::rename(&temp_path, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp_path);
+    })
 }
 
 pub fn read_for(snapshot_dir: &Path) -> io::Result<Option<String>> {
@@ -141,5 +150,38 @@ mod tests {
         let meta = std::fs::metadata(temp.path().join("share-token")).unwrap();
         let mode = meta.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "expected mode 0o600, got {mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_replaces_content_with_0600_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("senders.json");
+        write_private(&path, b"first").unwrap();
+        write_private(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected mode 0o600, got {mode:o}");
+    }
+
+    #[test]
+    fn concurrent_write_private_to_one_file_all_succeed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("senders.json");
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || write_private(&path, format!("{i}").as_bytes()))
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("senders.json")]);
     }
 }
