@@ -126,9 +126,8 @@ async fn serve_annotated_png(
 /// failure. The shared `bound` flag is set to true on successful bind and
 /// cleared if/when serve returns — the tray uses it as the health signal,
 /// mirroring the MCP server.
-pub async fn serve_share(base: PathBuf, port: u16, bound: Arc<std::sync::atomic::AtomicBool>) {
+pub async fn serve_share(app: Router, port: u16, bound: Arc<std::sync::atomic::AtomicBool>) {
     use std::sync::atomic::Ordering;
-    let app = build_share_router(base);
     let addr = format!("127.0.0.1:{port}");
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
@@ -316,7 +315,12 @@ mod tests {
 
         // port=0 → OS picks a free ephemeral port; we only assert the flag flips.
         let task = tokio::spawn(async move {
-            serve_share(temp.path().to_path_buf(), 0, bound_clone).await;
+            serve_share(
+                build_share_router(temp.path().to_path_buf()),
+                0,
+                bound_clone,
+            )
+            .await;
         });
 
         for _ in 0..50 {

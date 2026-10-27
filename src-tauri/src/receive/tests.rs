@@ -149,8 +149,9 @@ fn post(sender_id: Option<&str>, body: Body) -> Request<Body> {
     req.body(body).unwrap()
 }
 
+/// The guard turns a hang into a failure; a debug-build 24 MiB open under a full parallel suite is slow.
 async fn status(app: &Router, req: Request<Body>) -> StatusCode {
-    tokio::time::timeout(Duration::from_secs(20), app.clone().oneshot(req))
+    tokio::time::timeout(Duration::from_secs(120), app.clone().oneshot(req))
         .await
         .expect("the route answered in time")
         .unwrap()
@@ -268,7 +269,7 @@ async fn bad_delivery_json_gets_400() {
 
 #[tokio::test]
 async fn body_of_24mb_is_accepted() {
-    let h = harness(Duration::from_secs(20));
+    let h = harness(Duration::from_secs(60));
     let sealed = sealed_of_size(24 * MIB);
 
     let got = status(&h.app, post(Some(&fixture_sender().id), Body::from(sealed))).await;
@@ -279,7 +280,7 @@ async fn body_of_24mb_is_accepted() {
 
 #[tokio::test]
 async fn body_over_25mb_gets_413() {
-    let h = harness(Duration::from_secs(20));
+    let h = harness(Duration::from_secs(60));
     let id = fixture_sender().id;
     let too_big = seal::MAX_SEALED_BYTES + 1;
 
@@ -343,4 +344,26 @@ async fn slow_body_gets_408() {
     .await;
 
     assert_eq!(got, StatusCode::REQUEST_TIMEOUT);
+}
+
+#[test]
+fn route_constants_match_contract_json() {
+    let contract: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/ios-contract/contract.json"
+    ))
+    .unwrap();
+    let receive = &contract["receive"];
+    assert_eq!(receive["method"], "POST");
+    assert_eq!(receive["path"], router::PATH);
+    assert_eq!(
+        receive["sender_header"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase(),
+        SENDER_HEADER
+    );
+    assert_eq!(receive["status"]["ok_or_repeat"], 200);
+    assert_eq!(receive["status"]["unknown_sender_or_bad_seal"], 401);
+    assert_eq!(receive["status"]["too_large"], 413);
+    assert_eq!(receive["status"]["busy"], 503);
 }

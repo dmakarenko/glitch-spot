@@ -29,5 +29,21 @@
     "fields": ["url", "sender", "secret", "key"],
     "binary_fields": "base64url without padding",
     "url_field": "RFC 3986 percent-encoding of every byte outside the unreserved set"
+  },
+  "receive": {
+    "method": "POST",
+    "path": "/receive",
+    "sender_header": "X-Glitch-Spot-Sender",
+    "content_type": "application/octet-stream",
+    "body": "the sealed body",
+    "status": {
+      "ok_or_repeat": 200,
+      "bad_delivery": 400,
+      "unknown_sender_or_bad_seal": 401,
+      "receive_off": 404,
+      "body_read_timeout": 408,
+      "too_large": 413,
+      "busy": 503
+    }
   }
 }

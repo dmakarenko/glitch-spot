@@ -2,6 +2,7 @@
 
 pub mod pairing;
 pub mod router;
+pub mod window;
 
 #[cfg(test)]
 mod tests;

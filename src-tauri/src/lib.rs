@@ -317,7 +317,17 @@ async fn save_snapshot(
         .map_err(|e| e.to_string())?;
 
     state.snapshot_store.publish(snap.clone());
+    mark_new_snapshot(&app, &state);
 
+    clipboard_result?;
+
+    overlay::hide(&app).map_err(|e| e.to_string())?;
+    state.picker_state.reset_to_idle();
+    Ok(snap)
+}
+
+/// Updates the tray after a snapshot is published: its time, the share item, and the menu.
+fn mark_new_snapshot(app: &tauri::AppHandle, state: &AppState) {
     if let Ok(mut ts) = state.latest_snapshot_at.lock() {
         *ts = Some(chrono::Utc::now());
     }
@@ -325,13 +335,112 @@ async fn save_snapshot(
     if let Ok(mut s) = state.share_menu_state.lock() {
         *s = ShareMenuState::Idle;
     }
-    tray::refresh_menu(&app);
+    tray::refresh_menu(app);
+}
 
-    clipboard_result?;
+/// Shows a snapshot that the receive route saved and published; the clipboard and the overlay stay as they are.
+fn announce_arrival(app: &tauri::AppHandle, state: &AppState, snap: &snapshot::Snapshot) {
+    mark_new_snapshot(app, state);
+    let from = snap
+        .context
+        .app
+        .as_ref()
+        .map_or("iPhone", |a| a.name.as_str());
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app
+        .notification()
+        .builder()
+        .title("Glitch Spot")
+        .body(format!("Snapshot from {from}"))
+        .show();
+}
 
-    overlay::hide(&app).map_err(|e| e.to_string())?;
-    state.picker_state.reset_to_idle();
-    Ok(snap)
+fn tunnel_provider(
+    kind: settings::ProviderKind,
+) -> Arc<dyn share::tunnel::provider::TunnelProvider> {
+    match kind {
+        settings::ProviderKind::Cloudflared => Arc::new(share::tunnel::cloudflared::Cloudflared),
+        settings::ProviderKind::Ngrok => Arc::new(share::tunnel::ngrok::Ngrok),
+        settings::ProviderKind::Tailscale => Arc::new(share::tunnel::tailscale::Tailscale),
+    }
+}
+
+/// Starts (or reuses) the tunnel with the selected provider and returns its public URL.
+async fn start_tunnel(state: &AppState) -> Result<String, String> {
+    Arc::clone(&state.tunnel)
+        .start_tunnel(
+            tunnel_provider(state.settings.current_provider()),
+            share::router::SHARE_PORT,
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Turns the receive route on or off; on also starts the tunnel. Off leaves the tunnel for share links.
+pub(crate) async fn do_set_receive(state: &AppState, enabled: bool) -> Result<(), String> {
+    state
+        .settings
+        .save_receive_enabled(&state.config_dir, enabled)
+        .map_err(|e| e.to_string())?;
+    if enabled {
+        start_tunnel(state).await?;
+    }
+    Ok(())
+}
+
+/// Makes a new sender and shows its pairing QR code; with no tunnel URL it shows the error and makes no sender.
+pub(crate) async fn do_pair_iphone(app: &tauri::AppHandle, state: &AppState) -> Result<(), String> {
+    if !state.settings.receive_enabled() {
+        state
+            .settings
+            .save_receive_enabled(&state.config_dir, true)
+            .map_err(|e| e.to_string())?;
+    }
+    let tunnel_url = match start_tunnel(state).await {
+        Ok(url) => url,
+        Err(e) => return receive::window::show_error(app, &e).map_err(|e| e.to_string()),
+    };
+    let key = receive::pairing::desktop_key(&state.config_dir).map_err(|e| e.to_string())?;
+    let sender = receive::pairing::add_sender(&state.config_dir).map_err(|e| e.to_string())?;
+    let link = seal::pairing::link(
+        &format!("{tunnel_url}{}", receive::router::PATH),
+        &sender.id,
+        &sender.secret,
+        &key.public,
+    );
+    receive::window::show_pairing(app, &link).map_err(|e| e.to_string())
+}
+
+pub(crate) fn do_forget_iphones(state: &AppState) -> Result<(), String> {
+    receive::pairing::forget_senders(&state.config_dir).map_err(|e| e.to_string())
+}
+
+/// Starts the receive tunnel at launch, but only once the share server holds its port.
+async fn start_receive_at_launch(app: tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if !state.settings.receive_enabled() {
+        return;
+    }
+    for _ in 0..50 {
+        if state.share_bound.load(Ordering::SeqCst) {
+            if let Err(e) = start_tunnel(&state).await {
+                eprintln!("[glitch-spot receive] tunnel start failed: {e}");
+            }
+            tray::refresh_menu(&app);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app
+        .notification()
+        .builder()
+        .title("Glitch Spot")
+        .body(format!(
+            "Receive from iPhone is off for now: port {} is in use.",
+            share::router::SHARE_PORT
+        ))
+        .show();
 }
 
 /// Shares the latest snapshot: starts the tunnel, generates a token, writes it to disk,
@@ -347,19 +456,7 @@ pub(crate) async fn do_share_latest(
         .ok_or_else(|| "no snapshot to share".to_string())?;
     let snap_id = snap.id.clone();
 
-    let provider: Arc<dyn share::tunnel::provider::TunnelProvider> = match state
-        .settings
-        .current_provider()
-    {
-        settings::ProviderKind::Cloudflared => Arc::new(share::tunnel::cloudflared::Cloudflared),
-        settings::ProviderKind::Ngrok => Arc::new(share::tunnel::ngrok::Ngrok),
-        settings::ProviderKind::Tailscale => Arc::new(share::tunnel::tailscale::Tailscale),
-    };
-
-    let tunnel_url = Arc::clone(&state.tunnel)
-        .start_tunnel(provider, share::router::SHARE_PORT)
-        .await
-        .map_err(|e| e.to_string())?;
+    let tunnel_url = start_tunnel(state).await?;
 
     let token = share::token::generate();
     let snap_dir = snapshot::persist::snapshots_dir()
@@ -392,7 +489,12 @@ pub(crate) async fn do_set_tunnel_provider(state: &AppState, kind: String) -> Re
     state
         .settings
         .save_provider(&state.config_dir, parsed)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // The paired iPhones keep a receive URL; with a new provider, Dmitry pairs again.
+    if state.settings.receive_enabled() {
+        start_tunnel(state).await?;
+    }
+    Ok(())
 }
 
 /// Persists the tray icon appearance. The animation loop reads the same
@@ -709,7 +811,7 @@ async fn poll_hover(app: tauri::AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
-fn activate_application() {
+pub(crate) fn activate_application() {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
     unsafe {
@@ -721,7 +823,7 @@ fn activate_application() {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn activate_application() {}
+pub(crate) fn activate_application() {}
 
 #[tauri::command]
 async fn picker_select(
@@ -1307,11 +1409,25 @@ pub fn run() {
 
     let share_bound = Arc::new(AtomicBool::new(false));
     let share_base = snapshot::persist::snapshots_dir().ok();
+    let (arrivals_tx, mut arrivals_rx) = tokio::sync::mpsc::unbounded_channel();
     if let Some(base) = share_base.clone() {
+        let receive_state = receive::router::ReceiveState::new(
+            settings.clone(),
+            config_dir.clone(),
+            base.clone(),
+            snapshot_store.clone(),
+            arrivals_tx,
+        );
+        let app_router =
+            share::router::build_share_router(base).merge(receive::router::router(receive_state));
         let share_bound_for_serve = share_bound.clone();
         tauri::async_runtime::spawn(async move {
-            share::router::serve_share(base, share::router::SHARE_PORT, share_bound_for_serve)
-                .await;
+            share::router::serve_share(
+                app_router,
+                share::router::SHARE_PORT,
+                share_bound_for_serve,
+            )
+            .await;
         });
     } else {
         eprintln!("[glitch-spot] share server NOT started — could not resolve snapshots dir");
@@ -1346,7 +1462,7 @@ pub fn run() {
             pending_image: Mutex::new(None),
             share_menu_state: Mutex::new(ShareMenuState::Idle),
         })
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
@@ -1364,6 +1480,17 @@ pub fn run() {
 
             hotkey::register(app.handle())?;
             let _tray = tray::setup_tray(app.handle())?;
+
+            {
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    while let Some(snap) = arrivals_rx.recv().await {
+                        let state = app_handle.state::<AppState>();
+                        announce_arrival(&app_handle, &state, &snap);
+                    }
+                });
+                tauri::async_runtime::spawn(start_receive_at_launch(app.handle().clone()));
+            }
 
             // Startup sweep: delete snapshots that already exceed the retention
             // threshold and expire any stale in-memory state.

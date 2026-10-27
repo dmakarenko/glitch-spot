@@ -334,6 +334,15 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+fn notify(app: &AppHandle, body: &str) {
+    let _ = app
+        .notification()
+        .builder()
+        .title("Glitch Spot")
+        .body(body)
+        .show();
+}
+
 pub(crate) fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let state = app.state::<crate::AppState>();
 
@@ -530,6 +539,17 @@ pub(crate) fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tau
         .item(&redact_branded)
         .build()?;
 
+    let receive_toggle = CheckMenuItemBuilder::new("Receive from iPhone")
+        .id("receive_toggle")
+        .checked(state.settings.receive_enabled())
+        .build(app)?;
+    let pair_iphone = MenuItemBuilder::new("Pair iPhone…")
+        .id("pair_iphone")
+        .build(app)?;
+    let forget_iphones = MenuItemBuilder::new("Forget paired iPhones")
+        .id("forget_iphones")
+        .build(app)?;
+
     let launch_at_login = CheckMenuItemBuilder::new("Launch at Login")
         .id("launch_at_login")
         .checked(autostart_on)
@@ -593,6 +613,10 @@ pub(crate) fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tau
     };
 
     let menu_builder = menu_builder
+        .item(&PredefinedMenuItem::separator(app)?)
+        .item(&receive_toggle)
+        .item(&pair_iphone)
+        .item(&forget_iphones)
         .item(&PredefinedMenuItem::separator(app)?)
         .item(&retention_submenu)
         .item(&redaction_submenu)
@@ -935,6 +959,34 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<tauri::tray::TrayIcon
                         eprintln!("tray: set redaction style failed: {e}");
                     }
                     refresh_menu(&app);
+                }
+                "receive_toggle" => {
+                    let app2 = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = app2.state::<crate::AppState>();
+                        let enable = !state.settings.receive_enabled();
+                        if let Err(e) = crate::do_set_receive(&state, enable).await {
+                            notify(&app2, &format!("Receive from iPhone: {e}"));
+                        }
+                        refresh_menu(&app2);
+                    });
+                }
+                "pair_iphone" => {
+                    let app2 = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = app2.state::<crate::AppState>();
+                        if let Err(e) = crate::do_pair_iphone(&app2, &state).await {
+                            notify(&app2, &format!("Pair iPhone: {e}"));
+                        }
+                        refresh_menu(&app2);
+                    });
+                }
+                "forget_iphones" => {
+                    let state = app.state::<crate::AppState>();
+                    match crate::do_forget_iphones(&state) {
+                        Ok(()) => notify(&app, "Paired iPhones forgotten"),
+                        Err(e) => notify(&app, &format!("Forget paired iPhones: {e}")),
+                    }
                 }
                 "launch_at_login" => {
                     let manager = app.autolaunch();

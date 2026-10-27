@@ -1,5 +1,5 @@
 // ABOUTME: Vite build configuration for Glitch Spot's overlay + picker frontends.
-// ABOUTME: Two HTML entrypoints — overlay.html and picker.html — each bundled separately.
+// ABOUTME: Three HTML entrypoints — overlay.html, picker.html, and pair.html — each bundled separately.
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { resolve } from "path";
@@ -18,6 +18,7 @@ export default defineConfig({
       input: {
         overlay: resolve(__dirname, "overlay.html"),
         picker: resolve(__dirname, "picker.html"),
+        pair: resolve(__dirname, "pair.html"),
       },
     },
   },
