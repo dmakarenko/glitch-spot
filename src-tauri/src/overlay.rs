@@ -1,7 +1,7 @@
 // ABOUTME: Overlay window lifecycle: position over active monitor, show, hide.
 // ABOUTME: Supports two modes: `live` (transparent over desktop) and `frozen` (with screenshot).
 
-use crate::capture::CapturedFrame;
+use crate::capture::{CapturedFrame, DisplayKey};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 const OVERLAY_LABEL: &str = "overlay";
@@ -57,7 +57,7 @@ mod cg {
 pub enum OverlayError {
     #[error("overlay window not found")]
     WindowMissing,
-    #[error("no monitor found at cursor")]
+    #[error("display of the overlay not found")]
     NoMonitor,
     #[error("tauri error: {0}")]
     Tauri(#[from] tauri::Error),
@@ -75,25 +75,16 @@ enum ScreenRect {
     Full,
 }
 
-fn position_over_active_monitor(app: &tauri::AppHandle) -> Result<WebviewWindow, OverlayError> {
+fn position_over_display(
+    app: &tauri::AppHandle,
+    key: DisplayKey,
+) -> Result<WebviewWindow, OverlayError> {
     let window: WebviewWindow = app
         .get_webview_window(OVERLAY_LABEL)
         .ok_or(OverlayError::WindowMissing)?;
 
-    let cursor = app.cursor_position()?;
-    let monitor = app
-        .available_monitors()?
-        .into_iter()
-        .find(|m| {
-            let pos = m.position();
-            let size = m.size();
-            let x_min = pos.x as f64;
-            let y_min = pos.y as f64;
-            let x_max = x_min + size.width as f64;
-            let y_max = y_min + size.height as f64;
-            cursor.x >= x_min && cursor.x < x_max && cursor.y >= y_min && cursor.y < y_max
-        })
-        .ok_or(OverlayError::NoMonitor)?;
+    let (_, monitor) =
+        crate::capture::monitor_with_key(app, key).map_err(|_| OverlayError::NoMonitor)?;
 
     // Position over the monitor's *work area* — i.e., excluding the macOS menu
     // bar (and dock if present). For the frozen mode the capture is already
@@ -186,8 +177,8 @@ pub fn set_window_alpha(window: &WebviewWindow, alpha: f64) {
 pub fn set_window_alpha(_window: &WebviewWindow, _alpha: f64) {}
 
 /// Show the overlay as a transparent annotation layer over the live desktop.
-pub fn show_live(app: &tauri::AppHandle) -> Result<(), OverlayError> {
-    let window = position_over_active_monitor(app)?;
+pub fn show_live(app: &tauri::AppHandle, key: DisplayKey) -> Result<(), OverlayError> {
+    let window = position_over_display(app, key)?;
 
     // Show at alpha 0 so that macOS constrainFrameRect's position push (observed
     // on the primary display) isn't visible. The re-assert below corrects the
@@ -211,8 +202,8 @@ pub fn show_live(app: &tauri::AppHandle) -> Result<(), OverlayError> {
 /// Show the overlay in frozen mode with no frame yet — the grey "freeze
 /// engaged" backdrop. Shown immediately on trigger so the overlay paints before
 /// the (slower) screen capture runs; frames arrive afterwards via [`push_frame`].
-pub fn show_frozen_pending(app: &tauri::AppHandle) -> Result<(), OverlayError> {
-    let window = position_over_active_monitor(app)?;
+pub fn show_frozen_pending(app: &tauri::AppHandle, key: DisplayKey) -> Result<(), OverlayError> {
+    let window = position_over_display(app, key)?;
 
     // Show at alpha 0: prevents the brief wrong-position flash that macOS
     // constrainFrameRect causes on show(), and prevents a stale capture from a
@@ -364,7 +355,8 @@ pub fn show_image_mode(
     app: &tauri::AppHandle,
     payload: &ImageModePayload,
 ) -> Result<(), OverlayError> {
-    let window = position_over_active_monitor(app)?;
+    let key = crate::capture::display_under_cursor(app).map_err(|_| OverlayError::NoMonitor)?;
+    let window = position_over_display(app, key)?;
 
     // Show invisible, then reveal once the frame has painted — same alpha-0
     // dance as the live/frozen/window presents (avoids compositing a stale

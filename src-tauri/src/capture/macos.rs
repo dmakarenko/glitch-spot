@@ -1,5 +1,5 @@
 // ABOUTME: macOS implementation of screen capture using ScreenCaptureKit.
-// ABOUTME: Picks the display under the cursor via Tauri's available_monitors() API.
+// ABOUTME: Captures one display, found by its logical origin, or one window.
 
 use image::RgbaImage;
 use screencapturekit::screenshot_manager::{CGImageExt, SCScreenshotManager};
@@ -7,57 +7,27 @@ use screencapturekit::shareable_content::SCShareableContent;
 use screencapturekit::stream::configuration::SCStreamConfiguration;
 use screencapturekit::stream::content_filter::SCContentFilter;
 
-use super::{CaptureError, CapturedFrame};
+use super::{CaptureError, CapturedFrame, DisplayKey};
 
-pub(super) fn capture_active_monitor(
+pub(super) fn capture_display(
     app: &tauri::AppHandle,
+    key: DisplayKey,
 ) -> Result<CapturedFrame, CaptureError> {
-    let cursor = app
-        .cursor_position()
-        .map_err(|e| CaptureError::Platform(format!("cursor position: {e}")))?;
-
-    // Enumerate Tauri monitors in physical-pixel coordinates to find which one
-    // the cursor is on. SCDisplay.frame() is in logical points, so we avoid
-    // mixing units by doing all containment checks in physical pixels here.
-    //
-    // TODO(v0.1-followup): Tauri and SCShareableContent enumerate displays via
-    // CGGetActiveDisplayList; same-index ordering is assumed but not formally
-    // verified. A future hardening pass could match by SCDisplay::display_id()
-    // against a platform-native display identifier.
-    let monitors = app
-        .available_monitors()
-        .map_err(|e| CaptureError::Platform(format!("available monitors: {e}")))?;
-
-    let display_index = monitors
-        .iter()
-        .position(|m| {
-            let pos = m.position();
-            let size = m.size();
-            let x_min = pos.x as f64;
-            let y_min = pos.y as f64;
-            let x_max = x_min + size.width as f64;
-            let y_max = y_min + size.height as f64;
-            cursor.x >= x_min && cursor.x < x_max && cursor.y >= y_min && cursor.y < y_max
-        })
-        .unwrap_or_else(|| {
-            eprintln!(
-                "glitch-spot: cursor ({}, {}) not inside any monitor rect; falling back to display 0",
-                cursor.x, cursor.y
-            );
-            0
-        });
+    let (display_index, monitor) = super::monitor_with_key(app, key)?;
 
     let content = SCShareableContent::get()
         .map_err(|e| CaptureError::Platform(format!("shareable content: {e:?}")))?;
 
     let displays = content.displays();
-    let display = displays.get(display_index).ok_or(CaptureError::NoDisplay)?;
+    let display = displays
+        .iter()
+        .find(|d| key.matches(d.frame().origin.x, d.frame().origin.y))
+        .ok_or(CaptureError::NoDisplay)?;
 
     // Capture at full physical-pixel monitor resolution; we'll crop to the work
     // area (excluding macOS menu bar) after the capture completes. Doing the
     // crop in `image` rather than via SCStreamConfiguration::source_rect keeps
     // this independent of the crate's optional features.
-    let monitor = &monitors[display_index];
     let monitor_size = monitor.size();
     let config = SCStreamConfiguration::new()
         .with_width(monitor_size.width)
@@ -120,8 +90,8 @@ pub(super) fn capture_active_monitor(
 }
 
 pub(super) fn capture_window(
-    app: &tauri::AppHandle,
     window_id: u32,
+    scale_factor: f32,
 ) -> Result<CapturedFrame, CaptureError> {
     let content = SCShareableContent::get()
         .map_err(|e| CaptureError::Platform(format!("shareable content: {e:?}")))?;
@@ -136,33 +106,6 @@ pub(super) fn capture_window(
     let frame = window.frame();
     let logical_w = frame.size.width as f32;
     let logical_h = frame.size.height as f32;
-
-    // Determine the window's owning display so we know the scale factor.
-    let monitors = app
-        .available_monitors()
-        .map_err(|e| CaptureError::Platform(format!("monitors: {e}")))?;
-
-    // Determine the window's owning display by comparing its logical-point
-    // origin against each SCDisplay's logical frame (origins/sizes in points,
-    // matching the units of SCWindow.frame). Then look up the matching Tauri
-    // monitor's scale_factor by same-index ordering (same convention used in
-    // window_picker/macos.rs and capture_active_monitor's TODO note).
-    let display_index = content
-        .displays()
-        .iter()
-        .position(|d| {
-            let f = d.frame();
-            frame.origin.x >= f.origin.x
-                && frame.origin.x < f.origin.x + f.size.width
-                && frame.origin.y >= f.origin.y
-                && frame.origin.y < f.origin.y + f.size.height
-        })
-        .unwrap_or(0);
-
-    let scale_factor = monitors
-        .get(display_index)
-        .map(|m| m.scale_factor() as f32)
-        .unwrap_or(1.0);
 
     let physical_w = (logical_w * scale_factor).round() as u32;
     let physical_h = (logical_h * scale_factor).round() as u32;

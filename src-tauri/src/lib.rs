@@ -10,7 +10,6 @@ pub mod seal;
 pub mod settings;
 pub mod share;
 pub mod snapshot;
-mod spike_capture;
 mod tray;
 mod window_picker;
 
@@ -34,14 +33,19 @@ pub enum ShareMenuState {
     Ready(String),
 }
 
-/// Process-wide cache of the most recently captured frame.
-///
-/// Currently only populated by the frozen-overlay path; the live-overlay path
-/// doesn't capture at trigger time. When the save/persist slice lands, both
-/// paths will capture (live mode at save time, frozen mode at trigger time)
-/// and this slot becomes the staging area for the snapshot artifact.
+/// A captured frame, tagged with the picker-state generation of the session
+/// that captured it, so a save can reject the frame of another session.
+#[derive(Clone)]
+pub struct LatestFrame {
+    pub generation: u64,
+    pub frame: capture::CapturedFrame,
+}
+
 pub struct AppState {
-    pub latest_frame: Mutex<Option<capture::CapturedFrame>>,
+    /// The frame that the frozen, window, and image overlays show and save.
+    pub latest_frame: Mutex<Option<LatestFrame>>,
+    /// The display that the live overlay opened on; the live save captures it.
+    pub live_display: Mutex<Option<capture::DisplayKey>>,
     pub snapshot_store: Arc<mcp::store::SnapshotStore>,
     pub latest_snapshot_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     pub started_at: chrono::DateTime<chrono::Utc>,
@@ -154,7 +158,39 @@ fn reveal_window(window: tauri::WebviewWindow) {
 
 #[tauri::command]
 fn get_latest_frame(state: tauri::State<'_, AppState>) -> Option<capture::CapturedFrame> {
-    state.latest_frame.lock().ok().and_then(|g| g.clone())
+    state
+        .latest_frame
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|f| f.frame.clone()))
+}
+
+/// Cache `frame` for the session `generation`, only while that session is
+/// current. Returns false when a newer session started during the capture.
+fn publish_frame(state: &AppState, generation: u64, frame: capture::CapturedFrame) -> bool {
+    let Ok(mut slot) = state.latest_frame.lock() else {
+        return false;
+    };
+    if state.picker_state.generation() != generation {
+        return false;
+    }
+    *slot = Some(LatestFrame { generation, frame });
+    true
+}
+
+/// The cached frame, if the session `generation` captured it.
+fn frame_of_session(
+    slot: Option<LatestFrame>,
+    generation: u64,
+    mode: &str,
+) -> Result<capture::CapturedFrame, String> {
+    let cached = slot.ok_or_else(|| format!("no cached frame for {mode} mode"))?;
+    if cached.generation != generation {
+        return Err(format!(
+            "cached frame for {mode} mode is from an earlier session"
+        ));
+    }
+    Ok(cached.frame)
 }
 
 /// Resolve the frame to save for window mode. Window mode is frozen: the frame
@@ -164,13 +200,173 @@ fn get_latest_frame(state: tauri::State<'_, AppState>) -> Option<capture::Captur
 /// crop origin (window offset within its display, in physical pixels).
 fn resolve_window_save_frame(
     session: &picker_session::AnnotatingSession,
-    latest_frame: Option<capture::CapturedFrame>,
+    generation: u64,
+    latest_frame: Option<LatestFrame>,
 ) -> Result<(capture::CapturedFrame, (f32, f32)), String> {
-    let mut frame = latest_frame.ok_or_else(|| "no cached frame for window mode".to_string())?;
+    let mut frame = frame_of_session(latest_frame, generation, "window")?;
     frame.display_index = session.window.display_index;
     let crop_x = (session.window.bounds.x - session.display.x) as f32;
     let crop_y = (session.window.bounds.y - session.display.y) as f32;
     Ok((frame, (crop_x, crop_y)))
+}
+
+/// Resets the picker state to idle when a save ends, on every exit path, unless
+/// a newer session took over during the save.
+struct ResetOnDrop {
+    picker: Arc<picker_session::PickerStateHolder>,
+    generation: u64,
+}
+
+impl Drop for ResetOnDrop {
+    fn drop(&mut self) {
+        self.picker.reset_if_generation(self.generation);
+    }
+}
+
+struct PreparedSave {
+    built: snapshot::build::BuiltSnapshot,
+    annotated_image: image::RgbaImage,
+    base: std::path::PathBuf,
+}
+
+/// A frame to save, its crop origin, and its coordinate scale.
+type SaveFrame = (capture::CapturedFrame, Option<(f32, f32)>, f32);
+
+/// Hide the overlay and resolve the frame of a save in `mode`. `capture_live`
+/// captures a display for live mode.
+fn resolve_save_frame(
+    state: &AppState,
+    mode: &str,
+    generation: u64,
+    hide: impl FnOnce() -> Result<(), String>,
+    capture_live: impl FnOnce(capture::DisplayKey) -> Result<capture::CapturedFrame, String>,
+) -> Result<SaveFrame, String> {
+    match mode {
+        "frozen" => {
+            // Dismiss the overlay immediately — the saved image comes from the
+            // cached frame, not a re-capture, so hiding first doesn't affect the
+            // output. This matches `live` (which hides up front) so the overlay
+            // doesn't linger on screen during the annotate/encode/persist work.
+            hide()?;
+            let slot = state.latest_frame.lock().ok().and_then(|g| g.clone());
+            let frame = frame_of_session(slot, generation, "frozen")?;
+            let sf = frame.scale_factor;
+            Ok((frame, None, sf))
+        }
+        "live" => {
+            // Hide the overlay BEFORE capturing so the saved screenshot doesn't
+            // include our own annotation rectangles + checker pattern.
+            hide()?;
+            let key = state
+                .live_display
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .ok_or_else(|| "no display recorded for the live overlay".to_string())?;
+            let frame = capture_live(key)?;
+            let sf = frame.scale_factor;
+            Ok((frame, None, sf))
+        }
+        "window" => {
+            // Dismiss the overlay immediately (see the `frozen` arm) — window mode
+            // also saves from the cached frame, so hiding first is safe and keeps
+            // the overlay from lingering during the annotate/encode/persist work.
+            hide()?;
+            let session = match state.picker_state.current() {
+                picker_session::RunMode::Annotating { session } => session,
+                other => return Err(format!("save_snapshot('window') while in {:?}", other)),
+            };
+            let slot = state.latest_frame.lock().ok().and_then(|g| g.clone());
+            let (frame, crop) = resolve_window_save_frame(&session, generation, slot)?;
+            let sf = frame.scale_factor;
+            Ok((frame, Some(crop), sf))
+        }
+        "image" => {
+            hide()?;
+            let session = state
+                .pending_image
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .ok_or_else(|| "no pending image for image mode".to_string())?;
+            Ok((
+                session.frame,
+                Some(session.crop_origin),
+                session.coord_scale,
+            ))
+        }
+        other => Err(format!("unknown mode: {other}")),
+    }
+}
+
+/// Arm the idle reset, then resolve the frame and build the snapshot. The
+/// caller keeps the guard alive until its last save step ends.
+fn prepare_save(
+    state: &AppState,
+    mode: &str,
+    annotations: Vec<IncomingAnnotation>,
+    base: Result<std::path::PathBuf, String>,
+    hide: impl FnOnce() -> Result<(), String>,
+    capture_live: impl FnOnce(capture::DisplayKey) -> Result<capture::CapturedFrame, String>,
+) -> (ResetOnDrop, Result<PreparedSave, String>) {
+    let generation = state.picker_state.generation();
+    let idle = ResetOnDrop {
+        picker: state.picker_state.clone(),
+        generation,
+    };
+    let prepared = (|| -> Result<PreparedSave, String> {
+        let (frame, crop_origin, coord_scale) =
+            resolve_save_frame(state, mode, generation, hide, capture_live)?;
+        let base = base?;
+        let os_version = tauri_plugin_os::version().to_string();
+        let (mut built, annotated_image) = snapshot::build::build(
+            &frame,
+            mode,
+            annotations,
+            tauri_plugin_os::platform(),
+            &os_version,
+            &base,
+            crop_origin,
+            coord_scale,
+            state.settings.current_redaction_style(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        // For window mode, attach the captured window metadata to the snapshot
+        // *before* persisting, so the on-disk JSON (and share routes that read it)
+        // include context.window — not just the clipboard/MCP copy.
+        if mode == "window" {
+            if let picker_session::RunMode::Annotating { session } = state.picker_state.current() {
+                built.snapshot.context.window = Some(snapshot::WindowInfo {
+                    app_name: session.window.app_name.clone(),
+                    title: session.window.title.clone(),
+                    bounds: snapshot::WindowBounds {
+                        x: session.window.bounds.x,
+                        y: session.window.bounds.y,
+                        w: session.window.bounds.w,
+                        h: session.window.bounds.h,
+                    },
+                    window_id: session.window_id,
+                });
+            }
+        }
+        Ok(PreparedSave {
+            built,
+            annotated_image,
+            base,
+        })
+    })();
+    (idle, prepared)
+}
+
+fn notify(app: &tauri::AppHandle, body: String) {
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app
+        .notification()
+        .builder()
+        .title("Glitch Spot")
+        .body(body)
+        .show();
 }
 
 #[tauri::command]
@@ -180,100 +376,40 @@ async fn save_snapshot(
     mode: String,
     annotations: Vec<IncomingAnnotation>,
 ) -> Result<snapshot::Snapshot, String> {
-    let (frame, crop_origin, coord_scale) = match mode.as_str() {
-        "frozen" => {
-            // Dismiss the overlay immediately — the saved image comes from the
-            // cached frame, not a re-capture, so hiding first doesn't affect the
-            // output. This matches `live` (which hides up front) so the overlay
-            // doesn't linger on screen during the annotate/encode/persist work.
-            overlay::hide(&app).map_err(|e| e.to_string())?;
-            let frame = state
-                .latest_frame
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .ok_or_else(|| "no cached frame for frozen mode".to_string())?;
-            let sf = frame.scale_factor;
-            (frame, None, sf)
-        }
-        "live" => {
-            // Hide the overlay BEFORE capturing so the saved screenshot doesn't
-            // include our own annotation rectangles + checker pattern. A brief
-            // sleep gives macOS time to repaint without the overlay before the
-            // screen-capture sample fires.
-            overlay::hide(&app).map_err(|e| e.to_string())?;
-            std::thread::sleep(std::time::Duration::from_millis(120));
-            let frame = capture::capture_active_monitor(&app).map_err(|e| e.to_string())?;
-            let sf = frame.scale_factor;
-            (frame, None, sf)
-        }
-        "window" => {
-            // Dismiss the overlay immediately (see the `frozen` arm) — window mode
-            // also saves from the cached frame, so hiding first is safe and keeps
-            // the overlay from lingering during the annotate/encode/persist work.
-            overlay::hide(&app).map_err(|e| e.to_string())?;
-            let session = match state.picker_state.current() {
-                picker_session::RunMode::Annotating { session } => session,
-                other => return Err(format!("save_snapshot('window') while in {:?}", other)),
-            };
-            let cached = state.latest_frame.lock().ok().and_then(|g| g.clone());
-            let (frame, crop) = resolve_window_save_frame(&session, cached)?;
-            let sf = frame.scale_factor;
-            (frame, Some(crop), sf)
-        }
-        "image" => {
-            overlay::hide(&app).map_err(|e| e.to_string())?;
-            let session = state
-                .pending_image
-                .lock()
-                .ok()
-                .and_then(|mut g| g.take())
-                .ok_or_else(|| "no pending image for image mode".to_string())?;
-            (
-                session.frame,
-                Some(session.crop_origin),
-                session.coord_scale,
-            )
-        }
-        other => return Err(format!("unknown mode: {other}")),
-    };
-
-    let os_platform: &str = tauri_plugin_os::platform();
-    let os_version: String = tauri_plugin_os::version().to_string();
-
-    let base = snapshot::persist::snapshots_dir().map_err(|e| e.to_string())?;
-    let (mut built, annotated_image) = snapshot::build::build(
-        &frame,
+    let (idle, prepared) = prepare_save(
+        &state,
         &mode,
         annotations,
-        os_platform,
-        &os_version,
-        &base,
-        crop_origin,
-        coord_scale,
-        state.settings.current_redaction_style(),
-    )
-    .map_err(|e| e.to_string())?;
-
-    // For window mode, attach the captured window metadata to the snapshot
-    // *before* persisting, so the on-disk JSON (and share routes that read it)
-    // include context.window — not just the clipboard/MCP copy.
-    if mode == "window" {
-        if let picker_session::RunMode::Annotating { session } = state.picker_state.current() {
-            built.snapshot.context.window = Some(snapshot::WindowInfo {
-                app_name: session.window.app_name.clone(),
-                title: session.window.title.clone(),
-                bounds: snapshot::WindowBounds {
-                    x: session.window.bounds.x,
-                    y: session.window.bounds.y,
-                    w: session.window.bounds.w,
-                    h: session.window.bounds.h,
-                },
-                window_id: session.window_id,
-            });
-        }
+        snapshot::persist::snapshots_dir().map_err(|e| e.to_string()),
+        || overlay::hide(&app).map_err(|e| e.to_string()),
+        |key| {
+            // Give macOS time to repaint without the overlay before the capture.
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            capture::capture_display(&app, key).map_err(|e| e.to_string())
+        },
+    );
+    let result = match prepared {
+        Ok(prepared) => persist_and_publish(&app, &state, prepared).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = &result {
+        eprintln!("[glitch-spot] save failed: {e}");
+        notify(&app, format!("Couldn't save snapshot: {e}"));
     }
+    drop(idle);
+    result
+}
 
+async fn persist_and_publish(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    prepared: PreparedSave,
+) -> Result<snapshot::Snapshot, String> {
+    let PreparedSave {
+        built,
+        annotated_image,
+        base,
+    } = prepared;
     let snap = built.snapshot.clone();
 
     // Persist to disk and copy to the clipboard concurrently: the disk write
@@ -324,12 +460,9 @@ async fn save_snapshot(
     if let Ok(mut s) = state.share_menu_state.lock() {
         *s = ShareMenuState::Idle;
     }
-    tray::refresh_menu(&app);
+    tray::refresh_menu(app);
 
     clipboard_result?;
-
-    overlay::hide(&app).map_err(|e| e.to_string())?;
-    state.picker_state.reset_to_idle();
     Ok(snap)
 }
 
@@ -801,7 +934,7 @@ async fn picker_select(
         },
     };
 
-    state
+    let generation = state
         .picker_state
         .try_select_window(picker_session::AnnotatingSession {
             window_id,
@@ -827,19 +960,18 @@ async fn picker_select(
         });
     }
 
-    let mut frame = match capture::capture_window(&app, window_id) {
+    let mut frame = match capture::capture_window(window_id, display.scale_factor) {
         Ok(f) => f,
         Err(e) => {
-            use tauri_plugin_notification::NotificationExt;
-            let _ = app
-                .notification()
-                .builder()
-                .title("Glitch Spot")
-                .body("Selected window closed — annotations discarded")
-                .show();
             eprintln!("[glitch-spot] window capture failed: {e}");
-            overlay::hide(&app).map_err(|err| err.to_string())?;
-            state.picker_state.reset_to_idle();
+            // A newer session owns the overlay now: leave it alone.
+            if state.picker_state.reset_if_generation(generation) {
+                notify(
+                    &app,
+                    "Selected window closed — annotations discarded".into(),
+                );
+                overlay::hide(&app).map_err(|err| err.to_string())?;
+            }
             return Err(format!("window capture failed: {e}"));
         }
     };
@@ -848,10 +980,10 @@ async fn picker_select(
     // Cache for save reuse (get_latest_frame / save_snapshot read this) and push
     // to the already-visible overlay. push_frame runs after show_window_mode's
     // eval('window'), so the frontend resetFrames() cannot wipe the pushed frame.
-    if let Ok(mut guard) = state.latest_frame.lock() {
-        *guard = Some(frame.clone());
+    // A capture that a newer session outran reaches neither.
+    if publish_frame(&state, generation, frame.clone()) {
+        overlay::push_frame(&app, &frame).map_err(|e| e.to_string())?;
     }
-    overlay::push_frame(&app, &frame).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -916,22 +1048,42 @@ fn set_redaction_style(state: tauri::State<'_, AppState>, style: String) -> Resu
     do_set_redaction_style(&state, style)
 }
 
+/// The display under the cursor, where a new overlay opens. On failure the
+/// user gets a notification and the state stays idle.
+fn overlay_display(app: &tauri::AppHandle) -> anyhow::Result<capture::DisplayKey> {
+    capture::display_under_cursor(app).map_err(|e| {
+        notify(
+            app,
+            format!("Couldn't find the display under the cursor: {e}"),
+        );
+        anyhow::anyhow!("display under cursor: {e}")
+    })
+}
+
 pub(crate) async fn trigger_overlay_live(app: &tauri::AppHandle) -> anyhow::Result<()> {
-    if let Some(state) = app.try_state::<AppState>() {
-        state
-            .picker_state
-            .try_enter_live()
-            .map_err(anyhow::Error::msg)?;
-    }
+    let display = overlay_display(app)?;
+    let session = match app.try_state::<AppState>() {
+        Some(state) => {
+            let session = state
+                .picker_state
+                .try_enter_live()
+                .map_err(anyhow::Error::msg)?;
+            if let Ok(mut slot) = state.live_display.lock() {
+                *slot = Some(display);
+            }
+            Some(session)
+        }
+        None => None,
+    };
     let my_gen = app
         .try_state::<AppState>()
         .map(|s| s.live_generation.fetch_add(1, Ordering::SeqCst) + 1);
     // Roll back to Idle if showing the overlay fails, so the state machine
     // isn't left stuck in Live (later hotkeys would fail with "cannot enter").
-    let result = overlay::show_live(app).map_err(anyhow::Error::from);
+    let result = overlay::show_live(app, display).map_err(anyhow::Error::from);
     if result.is_err() {
-        if let Some(state) = app.try_state::<AppState>() {
-            state.picker_state.reset_to_idle();
+        if let Some((state, session)) = app.try_state::<AppState>().zip(session) {
+            state.picker_state.reset_if_generation(session);
         }
     } else {
         // Fallback reveal: show_live presents at alpha 0; the frontend normally
@@ -955,15 +1107,14 @@ pub(crate) async fn trigger_overlay_live(app: &tauri::AppHandle) -> anyhow::Resu
 }
 
 pub(crate) async fn trigger_overlay_frozen(app: &tauri::AppHandle) -> anyhow::Result<()> {
-    if let Some(state) = app.try_state::<AppState>() {
-        state
-            .picker_state
-            .try_enter_frozen()
-            .map_err(anyhow::Error::msg)?;
-    }
-    // Tag this frozen session. A cancel (hide_overlay) or a superseding session
-    // bumps the generation; a capture that finishes afterwards is dropped rather
-    // than overwriting a newer overlay with its now-stale screenshot.
+    let display = overlay_display(app)?;
+    let session = app
+        .try_state::<AppState>()
+        .map(|state| state.picker_state.try_enter_frozen())
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    // Tag this frozen session for the fallback reveal below. A capture that
+    // finishes after a cancel or a newer session is dropped by `publish_frame`.
     let my_gen = app
         .try_state::<AppState>()
         .map(|s| s.freeze_generation.fetch_add(1, Ordering::SeqCst) + 1);
@@ -983,7 +1134,7 @@ pub(crate) async fn trigger_overlay_frozen(app: &tauri::AppHandle) -> anyhow::Re
         // pressing the shortcut feels instant. show_frozen_pending presents at
         // alpha 0; the frontend's double-rAF revealOverlay() brings it to alpha 1
         // once the grey veil has painted at the correct position.
-        overlay::show_frozen_pending(app)?;
+        overlay::show_frozen_pending(app, display)?;
 
         // Fallback reveal: if the frontend's revealOverlay() signal is ever lost,
         // reveal after a short delay so the overlay can't stay invisible. Gate on
@@ -1005,32 +1156,27 @@ pub(crate) async fn trigger_overlay_frozen(app: &tauri::AppHandle) -> anyhow::Re
             });
         }
 
-        let frame = capture::capture_active_monitor(app)?;
+        let frame = capture::capture_display(app, display)?;
 
         // Drop the frame if this session was canceled or superseded while the
         // capture was running.
-        let still_current = app
+        let published = app
             .try_state::<AppState>()
-            .zip(my_gen)
-            .map(|(s, g)| s.freeze_generation.load(Ordering::SeqCst) == g)
-            .unwrap_or(true);
-        if !still_current {
-            return Ok(());
+            .zip(session)
+            .map_or(true, |(s, g)| publish_frame(&s, g, frame.clone()));
+        if published {
+            overlay::push_frame(app, &frame)?;
         }
-
-        if let Some(state) = app.try_state::<AppState>() {
-            if let Ok(mut slot) = state.latest_frame.lock() {
-                *slot = Some(frame.clone());
-            }
-        }
-        overlay::push_frame(app, &frame)?;
         Ok(())
     })();
     if result.is_err() {
-        if let Some(state) = app.try_state::<AppState>() {
-            state.picker_state.reset_to_idle();
+        let owned = app
+            .try_state::<AppState>()
+            .zip(session)
+            .map_or(true, |(s, g)| s.picker_state.reset_if_generation(g));
+        if owned {
+            let _ = overlay::hide(app);
         }
-        let _ = overlay::hide(app);
     }
     result
 }
@@ -1087,9 +1233,7 @@ async fn present_image(app: &tauri::AppHandle, path: std::path::PathBuf) -> anyh
                 coord_scale: fit.coord_scale,
             });
         }
-        if let Ok(mut f) = state.latest_frame.lock() {
-            *f = Some(frame.clone());
-        }
+        publish_frame(&state, state.picker_state.generation(), frame.clone());
     }
 
     let (x, y, w, h) = fit.css_rect;
@@ -1209,13 +1353,78 @@ mod tests {
         }
     }
 
+    fn tagged(generation: u64) -> Option<LatestFrame> {
+        Some(LatestFrame {
+            generation,
+            frame: sample_frame(),
+        })
+    }
+
+    fn test_state(dir: &std::path::Path) -> AppState {
+        AppState {
+            latest_frame: Mutex::new(None),
+            live_display: Mutex::new(None),
+            snapshot_store: Arc::new(mcp::store::SnapshotStore::new()),
+            latest_snapshot_at: Mutex::new(None),
+            started_at: chrono::Utc::now(),
+            tunnel: Arc::new(share::tunnel::TunnelManager::new()),
+            settings: Arc::new(settings::Settings::load_from(dir).unwrap()),
+            config_dir: dir.to_path_buf(),
+            mcp_bound: Arc::new(AtomicBool::new(false)),
+            share_bound: Arc::new(AtomicBool::new(false)),
+            picker_state: Arc::new(picker_session::PickerStateHolder::new()),
+            freeze_generation: Arc::new(AtomicU64::new(0)),
+            live_generation: Arc::new(AtomicU64::new(0)),
+            pending_image: Mutex::new(None),
+            share_menu_state: Mutex::new(ShareMenuState::Idle),
+        }
+    }
+
+    fn enter_annotating(state: &AppState) -> u64 {
+        let picking = picker_session::PickerSession {
+            windows: vec![],
+            displays: vec![],
+        };
+        state.picker_state.try_enter_picking(picking).unwrap();
+        state
+            .picker_state
+            .try_select_window(annotating_session())
+            .unwrap()
+    }
+
+    fn hide_ok() -> Result<(), String> {
+        Ok(())
+    }
+
+    fn capture_fails(_key: capture::DisplayKey) -> Result<capture::CapturedFrame, String> {
+        Err("capture failed".into())
+    }
+
+    fn save(
+        state: &AppState,
+        mode: &str,
+        capture_live: impl FnOnce(capture::DisplayKey) -> Result<capture::CapturedFrame, String>,
+    ) -> (ResetOnDrop, Result<PreparedSave, String>) {
+        prepare_save(
+            state,
+            mode,
+            vec![],
+            Ok(state.config_dir.clone()),
+            hide_ok,
+            capture_live,
+        )
+    }
+
+    fn assert_idle(state: &AppState) {
+        assert_eq!(state.picker_state.current(), picker_session::RunMode::Idle);
+    }
+
     #[test]
     fn window_save_reuses_cached_frame_and_computes_crop() {
         let session = annotating_session();
-        let cached = sample_frame();
-        let (frame, crop) = resolve_window_save_frame(&session, Some(cached.clone())).unwrap();
+        let (frame, crop) = resolve_window_save_frame(&session, 4, tagged(4)).unwrap();
         // Same pixels — no recapture.
-        assert_eq!(frame.png, cached.png);
+        assert_eq!(frame.png, sample_frame().png);
         // display_index tracks the window's display.
         assert_eq!(frame.display_index, 1);
         // Crop origin is the window's offset within its display, in physical px.
@@ -1225,29 +1434,131 @@ mod tests {
     #[test]
     fn window_save_errors_when_no_cached_frame() {
         let session = annotating_session();
-        let err = resolve_window_save_frame(&session, None).unwrap_err();
+        let err = resolve_window_save_frame(&session, 4, None).unwrap_err();
         assert!(err.contains("no cached frame"), "got: {err}");
+    }
+
+    #[test]
+    fn window_save_rejects_stale_frame_generation() {
+        let session = annotating_session();
+        let err = resolve_window_save_frame(&session, 5, tagged(4)).unwrap_err();
+        assert!(err.contains("earlier session"), "got: {err}");
+    }
+
+    #[test]
+    fn publish_frame_writes_only_for_the_current_session() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let state = test_state(temp.path());
+        let old = state.picker_state.try_enter_frozen().unwrap();
+        state.picker_state.reset_to_idle();
+        assert!(!publish_frame(&state, old, sample_frame()));
+        assert!(state.latest_frame.lock().unwrap().is_none());
+
+        let current = state.picker_state.try_enter_frozen().unwrap();
+        assert!(publish_frame(&state, current, sample_frame()));
+        let slot = state.latest_frame.lock().unwrap().clone().unwrap();
+        assert_eq!(slot.generation, current);
+    }
+
+    #[test]
+    fn failed_save_resets_to_idle_live() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let state = test_state(temp.path());
+        state.picker_state.try_enter_live().unwrap();
+        *state.live_display.lock().unwrap() = Some(capture::DisplayKey { x: 0.0, y: 0.0 });
+        let (idle, result) = save(&state, "live", capture_fails);
+        assert_eq!(result.err().as_deref(), Some("capture failed"));
+        drop(idle);
+        assert_idle(&state);
+    }
+
+    #[test]
+    fn failed_save_resets_to_idle_frozen() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let state = test_state(temp.path());
+        state.picker_state.try_enter_frozen().unwrap();
+        let (idle, result) = save(&state, "frozen", capture_fails);
+        assert!(result.err().unwrap().contains("no cached frame"));
+        drop(idle);
+        assert_idle(&state);
+    }
+
+    #[test]
+    fn failed_save_resets_to_idle_window() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let state = test_state(temp.path());
+        let current = enter_annotating(&state);
+        *state.latest_frame.lock().unwrap() = tagged(current - 1);
+        let (idle, result) = save(&state, "window", capture_fails);
+        assert!(result.err().unwrap().contains("earlier session"));
+        drop(idle);
+        assert_idle(&state);
+    }
+
+    #[test]
+    fn failed_save_after_frame_resolved_resets_to_idle() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let state = test_state(temp.path());
+        let current = state.picker_state.try_enter_frozen().unwrap();
+        // The frame resolves, then the build fails to decode its PNG bytes.
+        *state.latest_frame.lock().unwrap() = tagged(current);
+        let (idle, result) = save(&state, "frozen", capture_fails);
+        assert!(result.err().unwrap().contains("decode"));
+        drop(idle);
+        assert_idle(&state);
+    }
+
+    #[test]
+    fn newer_session_survives_the_end_of_an_old_save() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let state = test_state(temp.path());
+        state.picker_state.try_enter_live().unwrap();
+        *state.live_display.lock().unwrap() = Some(capture::DisplayKey { x: 0.0, y: 0.0 });
+        let (idle, _) = save(&state, "live", |_| {
+            // The picker hotkey force-resets and starts a new session mid-save.
+            state.picker_state.reset_to_idle();
+            let picking = picker_session::PickerSession {
+                windows: vec![],
+                displays: vec![],
+            };
+            state.picker_state.try_enter_picking(picking).unwrap();
+            Err("capture failed".into())
+        });
+        drop(idle);
+        assert!(matches!(
+            state.picker_state.current(),
+            picker_session::RunMode::Picking { .. }
+        ));
+    }
+
+    #[test]
+    fn live_save_captures_the_display_of_the_overlay() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let state = test_state(temp.path());
+        state.picker_state.try_enter_live().unwrap();
+        let overlay_display = capture::DisplayKey { x: -1512.0, y: 0.0 };
+        *state.live_display.lock().unwrap() = Some(overlay_display);
+        let mut captured = None;
+        let _ = save(&state, "live", |key| {
+            captured = Some(key);
+            Err("capture failed".into())
+        });
+        assert_eq!(captured, Some(overlay_display));
+    }
+
+    #[test]
+    fn live_save_without_an_overlay_display_fails() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let state = test_state(temp.path());
+        state.picker_state.try_enter_live().unwrap();
+        let (_, result) = save(&state, "live", capture_fails);
+        assert!(result.err().unwrap().contains("no display"));
     }
 
     #[test]
     fn app_state_latest_snapshot_at_starts_none() {
         let temp = tempfile::TempDir::new().unwrap();
-        let state = AppState {
-            latest_frame: Mutex::new(None),
-            snapshot_store: Arc::new(mcp::store::SnapshotStore::new()),
-            latest_snapshot_at: Mutex::new(None),
-            started_at: chrono::Utc::now(),
-            tunnel: Arc::new(share::tunnel::TunnelManager::new()),
-            settings: Arc::new(settings::Settings::load_from(temp.path()).unwrap()),
-            config_dir: temp.path().to_path_buf(),
-            mcp_bound: Arc::new(AtomicBool::new(false)),
-            share_bound: Arc::new(AtomicBool::new(false)),
-            picker_state: Arc::new(picker_session::PickerStateHolder::new()),
-            freeze_generation: Arc::new(AtomicU64::new(0)),
-            live_generation: Arc::new(AtomicU64::new(0)),
-            pending_image: Mutex::new(None),
-            share_menu_state: Mutex::new(ShareMenuState::Idle),
-        };
+        let state = test_state(temp.path());
         assert!(state.latest_snapshot_at.lock().unwrap().is_none());
     }
 
@@ -1331,6 +1642,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             latest_frame: Mutex::new(None),
+            live_display: Mutex::new(None),
             snapshot_store,
             latest_snapshot_at: Mutex::new(None),
             started_at: chrono::Utc::now(),
@@ -1403,7 +1715,6 @@ pub fn run() {
             reveal_window,
             get_latest_frame,
             save_snapshot,
-            spike_capture::spike_capture,
             share_latest,
             current_tunnel_state,
             set_tunnel_provider,
