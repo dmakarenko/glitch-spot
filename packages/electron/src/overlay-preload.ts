@@ -28,6 +28,9 @@ const bridge: GlitchSpotNativeBridge = {
   cancel(): void {
     ipcRenderer.send('glitch-spot:cancel')
   },
+  getRedactionStyle(): Promise<unknown> {
+    return ipcRenderer.invoke('glitch-spot:redaction-style')
+  },
 }
 
 contextBridge.exposeInMainWorld('glitchSpotBridge', bridge)

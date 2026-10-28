@@ -2,10 +2,11 @@
 // ABOUTME: TauriBridge wraps @tauri-apps/api; ElectronBridge wraps window.glitchSpotBridge.
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
-import type { AnnotationPayload, GlitchSpotNativeBridge } from '../../packages/electron/src/types'
+import type { AnnotationPayload, GlitchSpotNativeBridge, RedactionStyle } from '../../packages/electron/src/types'
+import { DEFAULT_REDACTION_STYLE, isRedactionStyle } from '../../packages/electron/src/types'
 
 export type ClipboardFormat = 'json' | 'image' | 'prompt'
-export type RedactionStyle = 'solid' | 'pixelated' | 'branded'
+export type { RedactionStyle }
 
 export interface OverlayBridge {
   onFrame(cb: (blobUrl: string) => void): Promise<() => void>
@@ -89,6 +90,8 @@ class ElectronBridge implements OverlayBridge {
   private cleanBase64: string | null = null
   private cleanBlobUrl: string | null = null
   private frameHandler: ((b64: string) => void) | null = null
+  // The style picked in the overlay toolbar; the host style is only the default.
+  private selectedStyle: RedactionStyle | null = null
 
   async onFrame(cb: (blobUrl: string) => void): Promise<() => void> {
     this.frameHandler = (b64: string) => {
@@ -148,9 +151,13 @@ class ElectronBridge implements OverlayBridge {
   }
   async setClipboardFormat(_format: ClipboardFormat): Promise<void> {}
   async getRedactionStyle(): Promise<RedactionStyle> {
-    return 'pixelated'
+    if (this.selectedStyle) return this.selectedStyle
+    const host = await window.glitchSpotBridge!.getRedactionStyle().catch(() => null)
+    return isRedactionStyle(host) ? host : DEFAULT_REDACTION_STYLE
   }
-  async setRedactionStyle(_style: RedactionStyle): Promise<void> {}
+  async setRedactionStyle(style: RedactionStyle): Promise<void> {
+    this.selectedStyle = style
+  }
 }
 
 export function createBridge(): OverlayBridge {

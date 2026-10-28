@@ -9,7 +9,8 @@ import {
   screen,
   type App,
 } from 'electron'
-import type { GlitchSnapshot, GlitchSpotConfig, GlitchSpotInstance, AnnotationPayload } from './types'
+import type { GlitchSnapshot, GlitchSpotConfig, GlitchSpotInstance, AnnotationPayload, RedactionStyle } from './types'
+import { DEFAULT_REDACTION_STYLE, isRedactionStyle } from './types'
 
 // Mirrors src/overlay/annotations/label.ts. Inlined to keep this package self-contained.
 function formatLabel(idx: number): string {
@@ -26,6 +27,7 @@ export class GlitchSpot {
   private snapshotHandler!: (event: Electron.IpcMainEvent, payload: unknown) => void
   private cancelHandler!: () => void
   private triggerHandler!: () => void
+  private redactionStyleHandler!: (event: Electron.IpcMainInvokeEvent) => RedactionStyle
   private syncBoundsHandler!: () => void
 
   private constructor(app: App, mainWindow: BrowserWindow, config: Required<GlitchSpotConfig>) {
@@ -125,9 +127,18 @@ export class GlitchSpot {
       this.active = false
     }
 
+    this.redactionStyleHandler = (event: Electron.IpcMainInvokeEvent) => {
+      if (event.sender !== this.overlay.webContents) {
+        console.warn('[glitch-spot] Rejected redaction-style IPC from unexpected sender')
+        return DEFAULT_REDACTION_STYLE
+      }
+      return this.config.redactionStyle
+    }
+
     ipcMain.on('glitch-spot:trigger', this.triggerHandler)
     ipcMain.on('glitch-spot:snapshot', this.snapshotHandler)
     ipcMain.on('glitch-spot:cancel', this.cancelHandler)
+    ipcMain.handle('glitch-spot:redaction-style', this.redactionStyleHandler)
   }
 
   private trackMainWindow(): void {
@@ -167,11 +178,16 @@ export class GlitchSpot {
 
   static init(app: App, mainWindow: BrowserWindow, config: GlitchSpotConfig): GlitchSpotInstance {
     if (!config.onSnapshot) throw new Error('[glitch-spot] onSnapshot is required')
+    const redactionStyle = config.redactionStyle ?? DEFAULT_REDACTION_STYLE
+    if (!isRedactionStyle(redactionStyle)) {
+      throw new Error(`[glitch-spot] unknown redactionStyle: ${String(redactionStyle)}`)
+    }
 
     const fullConfig: Required<GlitchSpotConfig> = {
       hotkey: config.hotkey ?? '',
       onSnapshot: config.onSnapshot,
       metadata: config.metadata ?? (() => ({})),
+      redactionStyle,
     }
 
     const instance = new GlitchSpot(app, mainWindow, fullConfig)
@@ -188,6 +204,7 @@ export class GlitchSpot {
         ipcMain.off('glitch-spot:trigger', instance.triggerHandler)
         ipcMain.off('glitch-spot:snapshot', instance.snapshotHandler)
         ipcMain.off('glitch-spot:cancel', instance.cancelHandler)
+        ipcMain.removeHandler('glitch-spot:redaction-style')
         instance.mainWindow.off('resize', instance.syncBoundsHandler)
         instance.mainWindow.off('move', instance.syncBoundsHandler)
         if (!instance.overlay.isDestroyed()) instance.overlay.destroy()

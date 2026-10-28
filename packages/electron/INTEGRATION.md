@@ -184,7 +184,7 @@ Main-process factory. Call once after `app.whenReady()`, after creating your mai
 
 **Returns:** `GlitchSpotInstance` — `{ open(): void; stop(): void }`.
 
-**Throws:** `Error` if `config.onSnapshot` is missing.
+**Throws:** `Error` if `config.onSnapshot` is missing or `config.redactionStyle` is not a known style.
 
 ### `GlitchSpotConfig`
 
@@ -196,16 +196,21 @@ interface GlitchSpotConfig {
   /** Required. Called with the completed snapshot. May be async. Errors are caught and logged. */
   onSnapshot: (snapshot: GlitchSnapshot) => void | Promise<void>
 
-  /** Optional. Called at capture time; return value merged into snapshot.context.app.metadata. */
+  /** Optional. Called when the user saves; return value becomes snapshot.context.app.metadata. */
   metadata?: () => Record<string, unknown>
+
+  /** Optional. The redaction style that the overlay starts with: 'solid', 'pixelated' (default), or 'branded' (the "Mosaic" style). */
+  redactionStyle?: 'solid' | 'pixelated' | 'branded'
 }
 ```
+
+**`redactionStyle`:** the overlay starts with this style; a style that the user picks in the overlay toolbar replaces it for that overlay. Both images of the snapshot get the style baked in before they reach `onSnapshot`. An unknown value makes `init()` throw.
 
 **Hotkey format:** Electron's [`globalShortcut`](https://www.electronjs.org/docs/latest/api/accelerator) syntax — e.g. `'Ctrl+Shift+G'`, `'CommandOrControl+Alt+Shift+B'`. On macOS, `'Ctrl'` is the literal Control key; use `'Cmd'` or `'CommandOrControl'` for ⌘.
 
 **`onSnapshot` errors:** thrown errors are caught and logged via `console.error`; they do not crash the host app or block the overlay from hiding.
 
-**`metadata()` is called synchronously at capture time** — keep it cheap. Use it to inject things like user ID, current route, or feature-flag state into every snapshot:
+**`metadata()` is called synchronously when the user saves the snapshot**, not when the overlay opens — keep it cheap. Use it to inject things like user ID, current route, or feature-flag state into every snapshot:
 
 ```typescript
 metadata: () => ({

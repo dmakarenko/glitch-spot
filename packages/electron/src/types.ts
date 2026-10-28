@@ -1,5 +1,14 @@
 // ABOUTME: Shared TypeScript types for the @glitch-spot/electron SDK.
-// ABOUTME: GlitchSnapshot is wire-compatible with the standalone app's schema.
+// ABOUTME: GlitchSnapshot is the SDK's own shape; it is not the standalone app's snapshot schema.
+
+/** How a redaction covers its region. `branded` is the "Mosaic" style of the standalone app. */
+export const REDACTION_STYLES = ['solid', 'pixelated', 'branded'] as const
+export type RedactionStyle = (typeof REDACTION_STYLES)[number]
+export const DEFAULT_REDACTION_STYLE: RedactionStyle = 'pixelated'
+
+export function isRedactionStyle(value: unknown): value is RedactionStyle {
+  return (REDACTION_STYLES as readonly unknown[]).includes(value)
+}
 
 export interface GlitchSnapshot {
   id: string
@@ -43,6 +52,8 @@ export interface GlitchSpotConfig {
   hotkey?: string
   onSnapshot: (snapshot: GlitchSnapshot) => void | Promise<void>
   metadata?: () => Record<string, unknown>
+  /** The redaction style that the overlay starts with. Defaults to `pixelated`. */
+  redactionStyle?: RedactionStyle
 }
 
 export interface GlitchSpotInstance {
@@ -55,4 +66,6 @@ export interface GlitchSpotNativeBridge {
   offFrame(cb: (base64Png: string) => void): void
   saveSnapshot(annotations: AnnotationPayload[], cleanBase64: string, annotatedBase64: string): void
   cancel(): void
+  /** The host's redaction style. Validate the value: it crosses an IPC boundary. */
+  getRedactionStyle(): Promise<unknown>
 }

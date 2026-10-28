@@ -7,6 +7,13 @@ const mockIpcRenderer = {
   on: vi.fn(),
   removeListener: vi.fn(),
   send: vi.fn(),
+  invoke: vi.fn(),
+}
+
+function frameListener(): (event: unknown, data: unknown) => void {
+  return mockIpcRenderer.on.mock.calls.find(
+    (call) => call[0] === 'glitch-spot:frame',
+  )?.[1] as (event: unknown, data: unknown) => void
 }
 
 vi.mock('electron', () => ({
@@ -29,16 +36,36 @@ describe('overlay-preload', () => {
         offFrame: expect.any(Function),
         saveSnapshot: expect.any(Function),
         cancel: expect.any(Function),
+        getRedactionStyle: expect.any(Function),
       }),
     )
   })
 
-  it('onFrame registers an ipcRenderer listener', async () => {
+  it('onFrame delivers each frame that arrives over IPC to the handler', async () => {
     await import('../src/overlay-preload')
     const bridge = mockContextBridge.exposeInMainWorld.mock.calls[0][1]
     const cb = vi.fn()
     bridge.onFrame(cb)
-    expect(mockIpcRenderer.on).toHaveBeenCalledWith('glitch-spot:frame', expect.any(Function))
+    frameListener()(null, 'base64data')
+    expect(cb).toHaveBeenCalledWith('base64data')
+  })
+
+  it('drops an empty or non-string frame', async () => {
+    await import('../src/overlay-preload')
+    const bridge = mockContextBridge.exposeInMainWorld.mock.calls[0][1]
+    const cb = vi.fn()
+    bridge.onFrame(cb)
+    frameListener()(null, '')
+    frameListener()(null, 42)
+    expect(cb).not.toHaveBeenCalled()
+  })
+
+  it('getRedactionStyle asks the main process for the host style', async () => {
+    mockIpcRenderer.invoke.mockResolvedValue('solid')
+    await import('../src/overlay-preload')
+    const bridge = mockContextBridge.exposeInMainWorld.mock.calls[0][1]
+    await expect(bridge.getRedactionStyle()).resolves.toBe('solid')
+    expect(mockIpcRenderer.invoke).toHaveBeenCalledWith('glitch-spot:redaction-style')
   })
 
   it('cancel sends glitch-spot:cancel IPC', async () => {
@@ -56,17 +83,14 @@ describe('overlay-preload', () => {
     bridge.onFrame(cb)
 
     // Simulate a frame arriving — cb should fire
-    const frameListener = mockIpcRenderer.on.mock.calls.find(
-      (call: [string, unknown]) => call[0] === 'glitch-spot:frame'
-    )?.[1] as (event: unknown, data: string) => void
-    frameListener?.(null, 'base64data')
+    frameListener()(null, 'base64data')
     expect(cb).toHaveBeenCalledTimes(1)
 
     // Remove handler
     bridge.offFrame(cb)
 
     // Simulate another frame — cb should NOT fire
-    frameListener?.(null, 'base64data2')
+    frameListener()(null, 'base64data2')
     expect(cb).toHaveBeenCalledTimes(1) // still 1, not 2
   })
 })
